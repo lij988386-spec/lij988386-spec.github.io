@@ -1160,6 +1160,10 @@ html[data-theme="dark"] .cover-latin{ color:#5FD3C4; }
    ============================================================ */
 window.ISLE = window.ISLE || {};
 
+/* 版本号：改内容时手动递增（语义化版本） */
+ISLE.VERSION = "2.0.0";
+ISLE.BUILD = "2026-12-14";
+
 ISLE.STAGES = [];
 ISLE.ALL_STAGES = [];
 
@@ -40902,7 +40906,7 @@ ISLE.register({
     var nStages = ALLF.length;
     var lname = (ISLE.langInfo ? ISLE.langInfo().name : "");
     $footer.innerHTML =
-      '<span>v2.0 · 语岛 · ' + (ISLE.LANGS ? ISLE.LANGS.length : 1) + ' 种语言 · ' +
+      '<span>v' + (ISLE.VERSION || "2.0.0") + ' · 语岛 · ' + (ISLE.LANGS ? ISLE.LANGS.length : 1) + ' 种语言 · ' +
         nStages + ' 个级别 · ' + nLessons + ' 课　（当前：' + esc(lname) + '）</span>' +
       '<span><button class="btn link tiny" data-act="about">设计说明</button>' +
       '<button class="btn link tiny" data-act="shop">岛屿装饰</button></span>' +
@@ -41040,7 +41044,7 @@ ISLE.register({
             : '<button class="btn lg" data-act="map">开始</button>') +
           '<button class="btn ghost lg" data-act="map">看级别地图</button>' +
         '</div>' +
-        '<div class="cover-foot">每级 5 课起 + 1 场 20 题自检　·　点上方语种牌可直接进入</div>' +
+        '<div class="cover-foot">v' + (ISLE.VERSION || "2.0.0") + '　·　每级 5 课起 + 1 场 20 题自检　·　点上方语种牌可直接进入</div>' +
       '</div></div>';
   }
 
