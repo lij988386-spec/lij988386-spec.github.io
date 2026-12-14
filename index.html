@@ -1134,7 +1134,7 @@ html[data-theme="dark"] .cover-latin{ color:#5FD3C4; }
 <body data-screen="cover">
 <div class="app">
   <header id="topbar" class="topbar"></header>
-  <main id="screen" class="screen" aria-live="polite"></main>
+  <main id="screen" class="screen" aria-live="polite"><div style="padding:80px 24px;text-align:center;color:#8A97A8;font-size:14px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif">正在加载语岛…<div style="margin-top:10px;font-size:12px;color:#B0BAC6">首次打开约 2MB，慢网络请稍等</div></div></main>
   <footer id="bottombar" class="bottombar"></footer>
 </div>
 
@@ -1161,7 +1161,7 @@ html[data-theme="dark"] .cover-latin{ color:#5FD3C4; }
 window.ISLE = window.ISLE || {};
 
 /* 版本号：改内容时手动递增（语义化版本） */
-ISLE.VERSION = "2.0.2";
+ISLE.VERSION = "2.1.0";
 ISLE.BUILD = "2026-12-14";
 
 ISLE.STAGES = [];
@@ -38427,7 +38427,9 @@ ISLE.register({
 (function () {
   "use strict";
 
-  var synth = window.speechSynthesis || null;
+  /* 老安卓 WebView 常常只暴露 webkit 前缀的语音接口 */
+  var synth = window.speechSynthesis || window.webkitSpeechSynthesis || null;
+  var Utter = window.SpeechSynthesisUtterance || window.webkitSpeechSynthesisUtterance || null;
   var voices = [];
   var unlocked = false;
   var lastError = "";
@@ -38449,7 +38451,7 @@ ISLE.register({
     try { synth.addEventListener("voiceschanged", refresh); } catch (e) {}
   }
 
-  function ttsSupported() { return !!synth && typeof window.SpeechSynthesisUtterance === "function"; }
+  function ttsSupported() { return !!synth && typeof Utter === "function"; }
 
   /* 音色挑选：目标语言优先，其次任何英语，最后系统默认 */
   function setPreferred(name) { preferred = name || ""; }
@@ -38545,7 +38547,7 @@ ISLE.register({
     if (unlocked || !synth) return;
     unlocked = true;
     try {
-      var u = new SpeechSynthesisUtterance(" ");
+      var u = new Utter(" ");
       u.volume = 0;
       u.rate = 1;
       u.lang = "en-GB";
@@ -38630,27 +38632,68 @@ ISLE.register({
      很多安卓浏览器（夸克、UC、微信内置、部分定制 WebView）没有 speechSynthesis，
      这里用有道词典的发音接口顶一下，至少能出声音。 */
   var onlineEl = null;
-  var ONLINE_BASE = "https://dict.youdao.com/dictvoice";
+  var onlineTried = {};
 
+  function makeAudio(url) {
+    var el = null;
+    try { el = new Audio(url); } catch (e) { el = null; }
+    if (!el) {
+      try { el = document.createElement("audio"); el.src = url; } catch (e) { el = null; }
+    }
+    return el;
+  }
+
+  /* 两个可用通道：有道覆盖四语，百度兜底英日 */
+  function providerUrl(provider, text, base) {
+    var t = String(text || "").slice(0, 220);
+    if (provider === "youdao") {
+      return "https://dict.youdao.com/dictvoice?audio=" + encodeURIComponent(t) +
+        "&le=" + base + (base === "en" ? "&type=2" : "");
+    }
+    var lan = { en: "en", ja: "jp", fr: "fr", es: "spa" }[base] || "en";
+    return "https://fanyi.baidu.com/gettts?lan=" + lan +
+      "&text=" + encodeURIComponent(t) + "&spd=3&source=web";
+  }
+
+  /* 依次尝试通道，任一出声即成功 */
   function onlineSpeak(text, lang) {
+    var base = baseLang(lang || "en-GB");
+    var list = (base === "en" || base === "ja") ? ["youdao", "baidu"] : ["youdao"];
+    var idx = 0;
+
     return new Promise(function (resolve) {
-      var t = String(text || "").trim();
-      if (!t) { resolve({ ok: true, via: "online" }); return; }
-      var base = baseLang(lang || "en-GB");
-      var url = ONLINE_BASE + "?audio=" + encodeURIComponent(t.slice(0, 220)) + "&le=" + base;
-      try {
-        if (onlineEl) { try { onlineEl.pause(); } catch (e) {} onlineEl = null; }
-        onlineEl = new Audio(url);
-        onlineEl.onended = function () { resolve({ ok: true, via: "online" }); };
-        onlineEl.onerror = function () { lastError = "online-error"; resolve({ ok: false, reason: "online-error" }); };
-        var play = onlineEl.play();
-        if (play && play.catch) {
-          play.catch(function () { lastError = "online-blocked"; resolve({ ok: false, reason: "blocked" }); });
+      function tryNext() {
+        if (idx >= list.length) { lastError = "online-all-failed"; resolve({ ok: false, reason: "online-all-failed" }); return; }
+        var provider = list[idx++];
+        var url = providerUrl(provider, text, base);
+        var el = makeAudio(url);
+        if (!el) { tryNext(); return; }
+
+        if (onlineEl) { try { onlineEl.pause(); } catch (e) {} }
+        onlineEl = el;
+
+        var settled = false;
+        function done(res) {
+          if (settled) return;
+          settled = true;
+          if (!res.ok) { onlineTried[provider] = true; tryNext(); }
+          else resolve(res);
         }
-      } catch (e) {
-        lastError = "online-throw";
-        resolve({ ok: false, reason: "online-throw" });
+
+        el.onended = function () { done({ ok: true, via: "online:" + provider }); };
+        el.onerror = function () { done({ ok: false }); };
+        var timer = setTimeout(function () { if (!settled) done({ ok: false }); }, 6000);
+
+        try {
+          var pr = el.play();
+          if (pr && pr.catch) pr.catch(function () { clearTimeout(timer); done({ ok: false }); });
+        } catch (e) {
+          clearTimeout(timer);
+          done({ ok: false });
+        }
       }
+      if (!String(text || "").trim()) { resolve({ ok: true, via: "online" }); return; }
+      tryNext();
     });
   }
 
@@ -38695,7 +38738,7 @@ ISLE.register({
         }
         function next() {
           if (idx >= parts.length) { finish({ ok: true }); return; }
-          var u = new SpeechSynthesisUtterance(parts[idx]);
+          var u = new Utter(parts[idx]);
           var v = pickVoice(opt.lang);
           if (v) { u.voice = v; u.lang = v.lang; }
           else { u.lang = opt.lang || "en-GB"; degraded = true; }
@@ -40841,6 +40884,20 @@ ISLE.register({
 
   /* ---------------- 小工具 ---------------- */
   /* 深色模式与字号 */
+  /* 首次触摸时把音频通道解锁：部分安卓把后续 play() 当作非用户手势而拦截 */
+  var audioWarmed = false;
+  function warmAudio() {
+    if (audioWarmed) return;
+    audioWarmed = true;
+    window.__isleAudioWarm = true;
+    try {
+      var a = new Audio("data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU4LjI5LjEwMAAAAAAAAAAAAAAA//tQxAADB8AhSmxhIIEVCSiQ7A8CQwCAJAgSJAwQkSJAg");
+      a.volume = 0.01;
+      var pr = a.play();
+      if (pr && pr.catch) pr.catch(function () {});
+    } catch (e) {}
+  }
+
   function applyUI() {
     var u = (E.ui ? E.ui() : { theme: "auto", font: 1 });
     var theme = u.theme || "auto";
@@ -42813,6 +42870,10 @@ ISLE.register({
     $modal = document.getElementById("modal");
     E.load();
     window.__isleBooted = true;
+    try {
+      document.addEventListener("touchstart", warmAudio, { once: true, passive: true });
+      document.addEventListener("pointerdown", warmAudio, { once: true });
+    } catch (e) {}
     applyUI();
     try { A.setPreferred(E.state.settings.voice || ""); } catch (e) {}
     chrome();
@@ -42864,12 +42925,22 @@ ISLE.register({
       msg("页面没能正常加载", "这个浏览器可能版本偏旧，或者页面被部分拦截。");
     }
   });
-  setTimeout(function () {
+  function stillEmpty() {
     var el = document.getElementById("screen");
-    if (el && !el.innerHTML && !window.__isleBooted) {
-      msg("页面还在加载", "如果你的浏览器版本较旧，建议换用最新版 Chrome / Edge / Safari 打开。");
+    if (!el) return false;
+    var t = (el.textContent || "").replace(/\s/g, "");
+    return t === "" || t.indexOf("正在加载语岛") === 0;
+  }
+  setTimeout(function () {
+    if (stillEmpty() && !window.__isleBooted) {
+      msg("页面还在加载", "这个页面约 2MB。如果你的网速较慢，请再等一会儿；或者换用最新版 Chrome / Edge / Safari 打开。");
     }
-  }, 4000);
+  }, 8000);
+  setTimeout(function () {
+    if (stillEmpty() && window.__isleBooted) {
+      msg("界面没能显示出来", "脚本已经运行，但界面渲染失败。请把下面这行信息告诉开发者。");
+    }
+  }, 12000);
 })();
 </script>
 </body>
