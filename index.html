@@ -1054,6 +1054,26 @@ html[data-theme="dark"] .cover-latin{ color:#5FD3C4; }
   .lang-grid{ grid-template-columns:1fr; }
 }
 
+
+/* ---- 访问验证码页 ---- */
+.gate{ min-height:78vh; display:flex; align-items:center; justify-content:center; padding:20px; }
+.gate-box{ width:100%; max-width:360px; text-align:center; }
+.gate-logo{ margin-bottom:14px; }
+.gate-title{ font-family:var(--serif); font-size:28px; color:var(--navy); margin:0 0 6px; letter-spacing:4px; }
+.gate-sub{ font-size:13.5px; color:var(--grey); margin:0 0 22px; }
+.gate-field{ margin-bottom:10px; }
+.gate-input{
+  width:100%; height:52px; text-align:center; font-size:24px; letter-spacing:8px;
+  border:1.5px solid var(--line); border-radius:12px; background:#fff; color:var(--navy);
+  font-family:inherit; outline:none;
+}
+.gate-input:focus{ border-color:var(--teal); box-shadow:0 0 0 3px rgba(44,124,124,.12); }
+.gate-err{ min-height:18px; font-size:12.5px; color:#B4544A; margin-bottom:10px; }
+.gate-btn{ width:100%; }
+.gate-tip{ margin-top:14px; font-size:12px; color:var(--grey-2); }
+html[data-theme="dark"] .gate-title{ color:#EAF0F8; }
+html[data-theme="dark"] .gate-input{ background:#161E29; border-color:#273140; color:#EAF0F8; }
+
 </style>
 <style>
 /* css/arcade.css */
@@ -1161,7 +1181,7 @@ html[data-theme="dark"] .cover-latin{ color:#5FD3C4; }
 window.ISLE = window.ISLE || {};
 
 /* 版本号：改内容时手动递增（语义化版本） */
-ISLE.VERSION = "2.2.0";
+ISLE.VERSION = "2.3.0";
 ISLE.BUILD = "2026-12-14";
 
 ISLE.STAGES = [];
@@ -10862,8 +10882,40 @@ ISLE.register({
     if (!ls.length) return false;
     return ls.every(function (l) { return !!S.done[l.id]; });
   }
-  function stageUnlocked(stageId) { return !!stageById(stageId); }
-  function lessonUnlocked(lessonId) { return !!findLesson(lessonId); }
+  /* ---- 级别顺序解锁（四语种通用） ----
+     通过上一级自检后，下一级才开放，避免一上来直接跳到雅思/最高级。 */
+  function stagesOfLang(lang) {
+    var src = (ISLE.ALL_STAGES && ISLE.ALL_STAGES.length) ? ISLE.ALL_STAGES : ISLE.STAGES;
+    var out = [];
+    for (var i = 0; i < src.length; i++) {
+      if ((src[i].lang || "en") === (lang || "en")) out.push(src[i]);
+    }
+    return out;
+  }
+
+  function prevStageOf(stageId) {
+    var st = stageById(stageId);
+    if (!st) return null;
+    var list = stagesOfLang(st.lang || "en");
+    var idx = -1;
+    for (var i = 0; i < list.length; i++) if (list[i].id === stageId) { idx = i; break; }
+    return idx > 0 ? list[idx - 1] : null;
+  }
+
+  function stageUnlocked(stageId) {
+    var st = stageById(stageId);
+    if (!st) return false;
+    var prev = prevStageOf(stageId);
+    if (!prev) return true;                     /* 第一级永远开放 */
+    var ex = S.exams[prev.id];
+    return !!(ex && ex.passed);
+  }
+
+  function lessonUnlocked(lessonId) {
+    var f = findLesson(lessonId);
+    if (!f) return false;
+    return stageUnlocked(f.stage.id);
+  }
   function stageProgress(stageId) {
     var ls = lessonsOf(stageId);
     var done = ls.filter(function (l) { return !!S.done[l.id]; }).length;
@@ -10887,7 +10939,7 @@ ISLE.register({
     var s = stageById(stageId);
     return s ? s.exam : null;
   }
-  function examOpen(stageId) { return !!stageById(stageId); }
+  function examOpen(stageId) { return stageUnlocked(stageId); }
   function buildExam(stageId) {
     var st = stageById(stageId);
     if (!st) return [];
@@ -11243,7 +11295,7 @@ ISLE.register({
     get state() { return S; },
     load: load, save: save, reset: reset,
     stages: stages, stageById: stageById, lessonsOf: lessonsOf, findLesson: findLesson,
-    lessonDone: lessonDone, stageLessonsDone: stageLessonsDone, stageUnlocked: stageUnlocked,
+    lessonDone: lessonDone, stageLessonsDone: stageLessonsDone, stageUnlocked: stageUnlocked, prevStageOf: prevStageOf,
     lessonUnlocked: lessonUnlocked, lessonStars: lessonStars, stageProgress: stageProgress,
     nextPlayable: nextPlayable, examOf: examOf, examOpen: examOpen, buildExam: buildExam,
     mastery: mastery, record: record, avgMastery: avgMastery, stageMastery: stageMastery,
@@ -13712,6 +13764,127 @@ ISLE.register({
 
 </script>
 <script>
+/* js/gate.js */
+/* ============================================================
+   语岛 · 访问验证码
+   · 每天换一个 6 位数字码
+   · 推算公式： (年份后两位 × 10000) + (月份 × 1000) + (日 × 10)
+       例：2026-12-15 → 26×10000 + 12×1000 + 15×10 = 260000+12000+150 = 272150
+   · 输入正确后本机永久记住（今天通过，明天照样能用）
+   · 也接受昨天的码（万一跨零点操作）
+   ============================================================ */
+(function () {
+  "use strict";
+
+  var KEY = "isle_pass_v1";
+
+  function pad6(n) {
+    var s = String(n);
+    while (s.length < 6) s = "0" + s;
+    return s;
+  }
+
+  /* 某天的码 */
+  function codeOf(date) {
+    var d = date || new Date();
+    var y = d.getFullYear() % 100;
+    var m = d.getMonth() + 1;
+    var day = d.getDate();
+    return pad6(y * 10000 + m * 1000 + day * 10);
+  }
+
+  function today() { return codeOf(new Date()); }
+
+  function yesterday() {
+    var d = new Date();
+    d.setDate(d.getDate() - 1);
+    return codeOf(d);
+  }
+
+  /* 是否已经通过验证（测试环境直接放行） */
+  function isOpen() {
+    if (window.__ISLE_TEST) return true;
+    try { return localStorage.getItem(KEY) === "ok"; } catch (e) { return false; }
+  }
+
+  function unlock() {
+    try { localStorage.setItem(KEY, "ok"); } catch (e) {}
+  }
+
+  /* 校验输入 */
+  function check(input) {
+    var v = String(input == null ? "" : input).replace(/[^0-9]/g, "");
+    if (v.length !== 6) return { ok: false, msg: "请输入 6 位数字验证码" };
+    if (v === today() || v === yesterday()) { unlock(); return { ok: true }; }
+    return { ok: false, msg: "验证码不正确，请核对日期后重试" };
+  }
+
+  /* 渲染验证页 */
+  function render(el, onOk) {
+    el.innerHTML =
+      '<div class="gate">' +
+        '<div class="gate-box">' +
+          '<div class="gate-logo">' +
+            '<svg viewBox="0 0 120 120" width="64" height="64" aria-hidden="true">' +
+              '<rect width="120" height="120" rx="26" fill="#1F3B73"/>' +
+              '<path d="M23 97H97" stroke="#B0DCD2" stroke-width="3" stroke-linecap="round"/>' +
+              '<path d="M52 50H68L72 92H48Z" fill="#2C7C7C"/>' +
+              '<rect x="49" y="47" width="22" height="4" fill="#F3EADA"/>' +
+              '<rect x="54" y="41" width="12" height="7" fill="#F3EADA"/>' +
+              '<path d="M52 41H68L60 35Z" fill="#2C7C7C"/>' +
+            '</svg>' +
+          '</div>' +
+          '<h1 class="gate-title">语　岛</h1>' +
+          '<p class="gate-sub">请输入今日验证码</p>' +
+          '<div class="gate-field">' +
+            '<input id="gate-code" class="gate-input" type="text" inputmode="numeric" ' +
+              'maxlength="6" autocomplete="off" placeholder="6 位数字" aria-label="验证码">' +
+          '</div>' +
+          '<div id="gate-err" class="gate-err"></div>' +
+          '<button id="gate-go" class="btn lg gate-btn" type="button">进入</button>' +
+          '<p class="gate-tip">验证码每天更换一次。通过后本机长期有效。</p>' +
+        '</div>' +
+      '</div>';
+
+    var input = el.querySelector("#gate-code");
+    var err = el.querySelector("#gate-err");
+    var btn = el.querySelector("#gate-go");
+
+    function submit() {
+      var r = check(input ? input.value : "");
+      if (r.ok) {
+        if (err) err.textContent = "";
+        onOk();
+      } else {
+        if (err) err.textContent = r.msg;
+        if (input) { try { input.select(); } catch (e) {} }
+        try { if (navigator.vibrate) navigator.vibrate(40); } catch (e) {}
+      }
+    }
+
+    if (btn) btn.addEventListener("click", submit);
+    if (input) {
+      input.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") submit();
+      });
+      setTimeout(function () { try { input.focus(); } catch (e) {} }, 60);
+    }
+  }
+
+  window.ISLE = window.ISLE || {};
+  ISLE.Gate = {
+    codeOf: codeOf,
+    today: today,
+    yesterday: yesterday,
+    isOpen: isOpen,
+    unlock: unlock,
+    check: check,
+    render: render
+  };
+})();
+
+</script>
+<script>
 /* js/ui.js */
 /* ============================================================
    语岛 · 界面 v1.0
@@ -14022,9 +14195,13 @@ ISLE.register({
     var cards = ISLE.STAGES.map(function (st, i) {
       var pr = E.stageProgress(st.id);
       var ex = s.exams[st.id];
-      var examTag = ex && ex.passed ? '<span class="pill ok">自检 ' + ex.score + '</span>'
-        : '<span class="pill amber">自检可做</span>';
-      return '<button class="stage' + (pr.pct >= 1 ? " complete" : "") + '" ' +
+      var locked = !E.stageUnlocked(st.id);
+      var need = locked && E.prevStageOf ? E.prevStageOf(st.id) : null;
+      var examTag = locked
+        ? '<span class="pill grey">🔒 先过' + (need ? "「" + esc(need.name) + "」" : "上一级") + '自检</span>'
+        : (ex && ex.passed ? '<span class="pill ok">自检 ' + ex.score + '</span>'
+        : '<span class="pill amber">自检可做</span>');
+      return '<button class="stage' + (pr.pct >= 1 ? " complete" : "") + (locked ? " locked" : "") + '" ' +
         'data-act="stage" data-id="' + st.id + '">' +
         '<span class="stage-badge" style="--tint:' + (st.color || ISLE.TINT[st.id] || "#1F3B73") + '">' + esc(st.name) + '</span>' +
         '<span class="stage-body">' +
@@ -14041,7 +14218,7 @@ ISLE.register({
       '<div class="page-head">' +
         '<div><div class="eyebrow">' + (ISLE.langInfo ? ISLE.langInfo().native.toUpperCase() : "SIX STAGES") + '</div>' +
           '<h1 class="h1">' + esc((ISLE.langInfo ? ISLE.langInfo().name : "") + '级别地图') + '</h1>' +
-          '<p class="muted small mb0">点任意级别开始；每级的课与自检全部开放。</p></div>' +
+          '<p class="muted small mb0">按顺序解锁：通过上一级的自检，下一级才开放。</p></div>' +
         '<div class="row wrap"><span class="pill">当前 ' + (c.label === "—" ? "入门" : c.label) + '</span>' +
           '<span class="pill grey">' + c.pct + '% 全程</span></div>' +
       '</div>' +
@@ -14129,6 +14306,27 @@ ISLE.register({
     var pr = E.stageProgress(stageId);
     var ex = s.exams[stageId];
     var cm = E.stageMastery(stageId);
+
+    if (!E.stageUnlocked(stageId)) {
+      var need = E.prevStageOf ? E.prevStageOf(stageId) : null;
+      $screen.innerHTML =
+        '<div class="page-head"><div><div class="eyebrow">LOCKED</div>' +
+          '<h1 class="h1">' + esc(st.name) + ' · ' + esc(st.cefr) + '</h1></div>' +
+          '<button class="btn ghost" data-act="map">← 级别地图</button></div>' +
+        '<div class="card" style="text-align:center;padding:40px 24px">' +
+          '<div style="font-size:40px;line-height:1">🔒</div>' +
+          '<h2 style="margin:14px 0 8px;font-size:18px">这一级还没解锁</h2>' +
+          '<p class="muted small" style="margin:0 0 18px">' +
+            (need ? '先通过「' + esc(need.name) + '」的 20 题自检，这里才会开放。' : '先完成前一级。') +
+          '</p>' +
+          (need
+            ? '<button class="btn teal" data-act="stage" data-id="' + esc(need.id) + '">去「' + esc(need.name) + '」看看</button>'
+            : '') +
+          ' <button class="btn ghost" data-act="map">回级别地图</button>' +
+        '</div>';
+      chrome();
+      return;
+    }
 
     var core = st.lessons.filter(function (l) { return !l.drill; });
     var drills = st.lessons.filter(function (l) { return l.drill; });
@@ -15510,7 +15708,15 @@ ISLE.register({
         toast(E.state.settings.voice ? "已切换音色" : "已恢复自动选择");
         break;
       case "map": setView("map"); chrome(); screenMap(); break;
-      case "stage": sfx("click"); screenStage(id); break;
+      case "stage":
+        sfx("click");
+        if (!E.stageUnlocked(id)) {
+          var needSt = E.prevStageOf ? E.prevStageOf(id) : null;
+          toast(needSt ? "先通过「" + needSt.name + "」的 20 题自检，本级才会解锁" : "这一级还没解锁");
+          break;
+        }
+        screenStage(id);
+        break;
       case "lesson": startLesson(id); break;
       case "exam": startExam(id); break;
       case "continue":
@@ -15722,6 +15928,22 @@ ISLE.register({
     $footer = document.getElementById("bottombar");
     $toast = document.getElementById("toast");
     $modal = document.getElementById("modal");
+
+    /* 访问验证：每天一个随机码，通过后本机长期有效 */
+    if (ISLE.Gate && !ISLE.Gate.isOpen()) {
+      window.__isleGateShown = true;
+      window.__isleBooted = true;      /* 避免白屏守护误报 */
+      try {
+        if ($topbar) $topbar.innerHTML = "";
+        if ($footer) $footer.innerHTML = "";
+      } catch (e) {}
+      ISLE.Gate.render($screen, function () {
+        window.__isleGateShown = false;
+        boot();
+      });
+      return;
+    }
+
     E.load();
     /* 拆分版：本文件只含一个语种，强制切到它 */
     if (ISLE.FORCED_LANG && ISLE.hasLang && ISLE.hasLang(ISLE.FORCED_LANG)) {
