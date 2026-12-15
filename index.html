@@ -1181,7 +1181,7 @@ html[data-theme="dark"] .gate-input{ background:#161E29; border-color:#273140; c
 window.ISLE = window.ISLE || {};
 
 /* 版本号：改内容时手动递增（语义化版本） */
-ISLE.VERSION = "2.3.0";
+ISLE.VERSION = "2.4.0";
 ISLE.BUILD = "2026-12-14";
 
 ISLE.STAGES = [];
@@ -10592,6 +10592,25 @@ ISLE.register({
     "fr-a1": 14, "fr-a2": 12, "fr-b1": 10, "fr-b2": 8, "fr-c1": 6, "fr-c2": 6
   };
 
+  /* 更简单的词：上一级词表里本级没有的词（用来做爬坡热身） */
+  function warmWords(stage) {
+    var all = ISLE.ALL_STAGES || ISLE.STAGES || [];
+    var lang = stage.lang || "en";
+    var list = all.filter(function (x) { return (x.lang || "en") === lang; });
+    var idx = list.indexOf(stage);
+    if (idx <= 0) return [];
+    var prev = list[idx - 1];
+    var pp = list[idx - 2];
+    /* 取上一级「这一级新增」的词；没有更前一级就用上一级全部 */
+    var lower = {};
+    (pp ? (pp.vocab || []) : []).forEach(function (v) { if (v && v.en) lower[v.en] = 1; });
+    var out = (prev.vocab || []).filter(function (v) {
+      return v && v.en && v.zh && !lower[v.en];
+    });
+    if (!out.length) out = (prev.vocab || []).filter(function (v) { return v && v.en && v.zh; });
+    return out;
+  }
+
   function pad(n) { return (n < 10 ? "0" : "") + n; }
   function rand(arr, n, exclude) {
     var pool = arr.filter(function (x) { return x.en !== exclude; });
@@ -10685,11 +10704,28 @@ ISLE.register({
     if (need <= 0) return;
     var bank = (stage.vocab || []).filter(function (v) { return v && v.en && v.zh; });
     if (bank.length < 6) return;
+    var warm = warmWords(stage);
 
     for (var k = 0; k < need; k++) {
       var offset = (k * 6) % bank.length;
       var words = [];
-      for (var i = 0; i < 6; i++) words.push(bank[(offset + i) % bank.length]);
+      /* 爬坡：前两节词汇课先混入更简单的词，再逐步全用本级词 */
+      if ((k < 2) && warm.length) {
+        var take = k === 0 ? 4 : 2;
+        var wp = warm.slice();
+        while (wp.length && words.length < take) {
+          words.push(wp.splice(Math.floor(Math.random() * wp.length), 1)[0]);
+        }
+      }
+      var usedEn = {};
+      words.forEach(function (w) { usedEn[w.en] = 1; });
+      for (var i = 0; words.length < 6 && i < bank.length * 2; i++) {
+        var cand = bank[(offset + i) % bank.length];
+        if (usedEn[cand.en]) continue;
+        usedEn[cand.en] = 1;
+        words.push(cand);
+      }
+      while (words.length < 6) words.push(bank[words.length % bank.length]);
       var lang = stage.lang || "en";
       var kinds = (lang !== "en" && ISLE.conj) ? KINDS_CONJ : KINDS;
       var tasks = words.map(function (w, i) {
@@ -10708,6 +10744,45 @@ ISLE.register({
         tasks: tasks
       });
     }
+  });
+
+  /* ---- 难度爬坡：每一级的第一节课，开头先来 3 道更简单的题 ---- */
+  (ISLE.ALL_STAGES || ISLE.STAGES || []).forEach(function (stage) {
+    if (stage.__warmDone) return;
+    var all = ISLE.ALL_STAGES || ISLE.STAGES || [];
+    var lang = stage.lang || "en";
+    var list = all.filter(function (x) { return (x.lang || "en") === lang; });
+    var si = list.indexOf(stage);
+    if (si <= 0) return;
+    var first = stage.lessons && stage.lessons[0];
+    if (!first || !first.tasks) return;
+    var warm = warmWords(stage);
+    if (!warm.length) return;
+
+    var pick = [], wp = warm.slice();
+    while (wp.length && pick.length < 3) {
+      pick.push(wp.splice(Math.floor(Math.random() * wp.length), 1)[0]);
+    }
+    var wt = pick.map(function (w, idx) {
+      var others = [], op = warm.slice(), tries = 0;
+      while (op.length && others.length < 3 && tries < 40) {
+        tries++;
+        var o = op.splice(Math.floor(Math.random() * op.length), 1)[0];
+        if (o.zh !== w.zh) others.push(o);
+      }
+      var opts = [w.zh].concat(others.map(function (o) { return o.zh; }))
+        .sort(function () { return Math.random() - 0.5; });
+      return {
+        id: first.id + "-warm" + idx,
+        type: "listen", kc: "warm:" + stage.id, w: w.en,
+        prompt: "热身 · 「" + w.en + "」是什么意思？",
+        audio: w.en, options: opts, answer: opts.indexOf(w.zh),
+        explain: w.en + "　=　" + w.zh,
+        tip: "先用上一级的词热个身，再进本级内容。"
+      };
+    });
+    first.tasks = wt.concat(first.tasks);
+    stage.__warmDone = true;
   });
 })();
 
@@ -10902,19 +10977,53 @@ ISLE.register({
     return idx > 0 ? list[idx - 1] : null;
   }
 
-  function stageUnlocked(stageId) {
+  /* 级别全部开放：不做锁定，难度靠「爬坡」过渡 */
+  function stageUnlocked(stageId) { return !!stageById(stageId); }
+
+  function lessonUnlocked(lessonId) { return !!findLesson(lessonId); }
+
+  /* ---- 难度爬坡 ----
+     取「比本级更容易」的词：优先用上一级词表里本级没有的词，
+     没有上一级时用本级词表靠前的常用词。 */
+  function warmPool(stageId) {
     var st = stageById(stageId);
-    if (!st) return false;
+    if (!st) return [];
     var prev = prevStageOf(stageId);
-    if (!prev) return true;                     /* 第一级永远开放 */
-    var ex = S.exams[prev.id];
-    return !!(ex && ex.passed);
+    /* 注意：本级词表已经累积包含所有低级别的词，
+       所以「更简单的词」直接取上一级的词表即可。 */
+    var out = [];
+    if (prev) {
+      /* 取「上一级这一级新增的词」（上一级去掉更前一级），更贴近过渡的感觉 */
+      var pp = prevStageOf(prev.id);
+      var lower = {};
+      (pp ? (pp.vocab || []) : []).forEach(function (v) { if (v && v.en) lower[v.en] = 1; });
+      (prev.vocab || []).forEach(function (v) {
+        if (v && v.en && v.zh && !lower[v.en]) out.push(v);
+      });
+      if (!out.length) {
+        (prev.vocab || []).forEach(function (v) { if (v && v.en && v.zh) out.push(v); });
+      }
+    }
+    if (!out.length) {
+      out = (st.vocab || []).filter(function (v) { return v && v.en && v.zh; })
+        .slice(0, Math.min(40, (st.vocab || []).length));
+    }
+    return out;
   }
 
-  function lessonUnlocked(lessonId) {
-    var f = findLesson(lessonId);
-    if (!f) return false;
-    return stageUnlocked(f.stage.id);
+  /* 取 n 个用于热身的词：约 40% 来自更简单的词池，其余来自本级 */
+  function rampPool(stageId, n) {
+    var st = stageById(stageId);
+    if (!st) return [];
+    var warm = warmPool(stageId);
+    var nWarm = Math.min(Math.max(1, Math.round(n * 0.4)), warm.length);
+    var picked = shuffle(warm.slice()).slice(0, nWarm);
+    var have = {};
+    picked.forEach(function (v) { have[v.en] = 1; });
+    var own = shuffle((st.vocab || []).filter(function (v) {
+      return v && v.en && v.zh && !have[v.en];
+    })).slice(0, n - picked.length);
+    return shuffle(picked.concat(own));
   }
   function stageProgress(stageId) {
     var ls = lessonsOf(stageId);
@@ -10939,7 +11048,7 @@ ISLE.register({
     var s = stageById(stageId);
     return s ? s.exam : null;
   }
-  function examOpen(stageId) { return stageUnlocked(stageId); }
+  function examOpen(stageId) { return !!stageById(stageId); }
   function buildExam(stageId) {
     var st = stageById(stageId);
     if (!st) return [];
@@ -10962,7 +11071,7 @@ ISLE.register({
         });
       }
     }
-    var pool = shuffle(st.vocab.slice()).slice(0, 8);
+    var pool = rampPool(st.id, 8);      /* 爬坡：部分来自更简单的词 */
     var extra = pool.map(function (w, i) {
       var others = shuffle(st.vocab.filter(function (v) { return v.en !== w.en; })).slice(0, 3);
       if (i % 2 === 0) {
@@ -11296,6 +11405,7 @@ ISLE.register({
     load: load, save: save, reset: reset,
     stages: stages, stageById: stageById, lessonsOf: lessonsOf, findLesson: findLesson,
     lessonDone: lessonDone, stageLessonsDone: stageLessonsDone, stageUnlocked: stageUnlocked, prevStageOf: prevStageOf,
+    warmPool: warmPool, rampPool: rampPool,
     lessonUnlocked: lessonUnlocked, lessonStars: lessonStars, stageProgress: stageProgress,
     nextPlayable: nextPlayable, examOf: examOf, examOpen: examOpen, buildExam: buildExam,
     mastery: mastery, record: record, avgMastery: avgMastery, stageMastery: stageMastery,
@@ -12836,7 +12946,36 @@ ISLE.register({
     lastStageId = stageId;
     var stage = stageById(stageId);
     if (!stage) return;
-    var pool = shuffle(stage.vocab);
+    /* 爬坡：先出约四成更简单的词，再过渡到本级 */
+    var rampWarm = [];
+    (function () {
+      var all = ISLE.ALL_STAGES || ISLE.STAGES || [];
+      var lang = stage.lang || "en";
+      var list = all.filter(function (x) { return (x.lang || "en") === lang; });
+      var si = list.indexOf(stage);
+      if (si > 0) {
+        var prevS = list[si - 1];
+        var ppS = list[si - 2];
+        var lower = {};
+        (ppS ? (ppS.vocab || []) : []).forEach(function (v) { if (v && v.en) lower[v.en] = 1; });
+        rampWarm = (prevS.vocab || []).filter(function (v) {
+          return v && v.en && v.zh && !lower[v.en];
+        });
+        if (!rampWarm.length) {
+          rampWarm = (prevS.vocab || []).filter(function (v) { return v && v.en && v.zh; });
+        }
+      }
+    })();
+    var pool;
+    if (rampWarm.length) {
+      var nw = Math.min(Math.max(1, Math.round(n * 0.4)), rampWarm.length);
+      var warmPick = shuffle(rampWarm).slice(0, nw);
+      var usedW = {};
+      warmPick.forEach(function (v) { usedW[v.en] = 1; });
+      pool = warmPick.concat(shuffle(stage.vocab).filter(function (v) { return !usedW[v.en]; }));
+    } else {
+      pool = shuffle(stage.vocab);
+    }
     /* 只取能出四选一的词 */
     var picked = [], usedZh = {};
     for (var i = 0; i < pool.length && picked.length < n; i++) {
@@ -14195,13 +14334,9 @@ ISLE.register({
     var cards = ISLE.STAGES.map(function (st, i) {
       var pr = E.stageProgress(st.id);
       var ex = s.exams[st.id];
-      var locked = !E.stageUnlocked(st.id);
-      var need = locked && E.prevStageOf ? E.prevStageOf(st.id) : null;
-      var examTag = locked
-        ? '<span class="pill grey">🔒 先过' + (need ? "「" + esc(need.name) + "」" : "上一级") + '自检</span>'
-        : (ex && ex.passed ? '<span class="pill ok">自检 ' + ex.score + '</span>'
-        : '<span class="pill amber">自检可做</span>');
-      return '<button class="stage' + (pr.pct >= 1 ? " complete" : "") + (locked ? " locked" : "") + '" ' +
+      var examTag = ex && ex.passed ? '<span class="pill ok">自检 ' + ex.score + '</span>'
+        : '<span class="pill amber">自检可做</span>';
+      return '<button class="stage' + (pr.pct >= 1 ? " complete" : "") + '" ' +
         'data-act="stage" data-id="' + st.id + '">' +
         '<span class="stage-badge" style="--tint:' + (st.color || ISLE.TINT[st.id] || "#1F3B73") + '">' + esc(st.name) + '</span>' +
         '<span class="stage-body">' +
@@ -14218,7 +14353,7 @@ ISLE.register({
       '<div class="page-head">' +
         '<div><div class="eyebrow">' + (ISLE.langInfo ? ISLE.langInfo().native.toUpperCase() : "SIX STAGES") + '</div>' +
           '<h1 class="h1">' + esc((ISLE.langInfo ? ISLE.langInfo().name : "") + '级别地图') + '</h1>' +
-          '<p class="muted small mb0">按顺序解锁：通过上一级的自检，下一级才开放。</p></div>' +
+          '<p class="muted small mb0">任意级别都能直接进；前几题会先用简单一点的词热身。</p></div>' +
         '<div class="row wrap"><span class="pill">当前 ' + (c.label === "—" ? "入门" : c.label) + '</span>' +
           '<span class="pill grey">' + c.pct + '% 全程</span></div>' +
       '</div>' +
@@ -14306,27 +14441,6 @@ ISLE.register({
     var pr = E.stageProgress(stageId);
     var ex = s.exams[stageId];
     var cm = E.stageMastery(stageId);
-
-    if (!E.stageUnlocked(stageId)) {
-      var need = E.prevStageOf ? E.prevStageOf(stageId) : null;
-      $screen.innerHTML =
-        '<div class="page-head"><div><div class="eyebrow">LOCKED</div>' +
-          '<h1 class="h1">' + esc(st.name) + ' · ' + esc(st.cefr) + '</h1></div>' +
-          '<button class="btn ghost" data-act="map">← 级别地图</button></div>' +
-        '<div class="card" style="text-align:center;padding:40px 24px">' +
-          '<div style="font-size:40px;line-height:1">🔒</div>' +
-          '<h2 style="margin:14px 0 8px;font-size:18px">这一级还没解锁</h2>' +
-          '<p class="muted small" style="margin:0 0 18px">' +
-            (need ? '先通过「' + esc(need.name) + '」的 20 题自检，这里才会开放。' : '先完成前一级。') +
-          '</p>' +
-          (need
-            ? '<button class="btn teal" data-act="stage" data-id="' + esc(need.id) + '">去「' + esc(need.name) + '」看看</button>'
-            : '') +
-          ' <button class="btn ghost" data-act="map">回级别地图</button>' +
-        '</div>';
-      chrome();
-      return;
-    }
 
     var core = st.lessons.filter(function (l) { return !l.drill; });
     var drills = st.lessons.filter(function (l) { return l.drill; });
@@ -15708,15 +15822,7 @@ ISLE.register({
         toast(E.state.settings.voice ? "已切换音色" : "已恢复自动选择");
         break;
       case "map": setView("map"); chrome(); screenMap(); break;
-      case "stage":
-        sfx("click");
-        if (!E.stageUnlocked(id)) {
-          var needSt = E.prevStageOf ? E.prevStageOf(id) : null;
-          toast(needSt ? "先通过「" + needSt.name + "」的 20 题自检，本级才会解锁" : "这一级还没解锁");
-          break;
-        }
-        screenStage(id);
-        break;
+      case "stage": sfx("click"); screenStage(id); break;
       case "lesson": startLesson(id); break;
       case "exam": startExam(id); break;
       case "continue":
